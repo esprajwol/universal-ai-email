@@ -1,73 +1,240 @@
 // ============================================================
-// Gmail Adapter — Google Gmail API integration
+// Gmail Provider Adapter — Google Gmail API v1 integration
+// Implements the EmailProvider interface for Gmail accounts
 // ============================================================
-// This is the real Gmail adapter using the googleapis library.
-// Requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET env vars.
-// Currently a structural implementation ready for OAuth hookup.
 
+import { google, gmail_v1 } from 'googleapis';
 import {
   EmailProvider,
   EmailProviderId,
   EmailAccount,
   Email,
+  EmailAddress,
   ListOptions,
   ListResult,
   Draft,
-  EmailAddress,
   Label,
   Folder,
+  Attachment,
 } from './types';
 
-export class GmailAdapter implements EmailProvider {
-  readonly providerId: EmailProviderId = 'gmail';
+function getGmailClient(account: EmailAccount): gmail_v1.Gmail {
+  const auth = new google.auth.OAuth2(
+    process.env.GOOGLE_CLIENT_ID,
+    process.env.GOOGLE_CLIENT_SECRET
+  );
+  auth.setCredentials({
+    access_token: account.accessToken,
+    refresh_token: account.refreshToken,
+  });
+  return google.gmail({ version: 'v1', auth });
+}
 
-  private getAuth(account: EmailAccount) {
-    // In production: create OAuth2 client with account tokens
-    const { google } = require('googleapis');
-    const oauth2Client = new google.auth.OAuth2(
-      process.env.GOOGLE_CLIENT_ID,
-      process.env.GOOGLE_CLIENT_SECRET,
-      `${process.env.NEXTAUTH_URL}/api/auth/callback/google`
-    );
-    oauth2Client.setCredentials({
-      access_token: account.accessToken,
-      refresh_token: account.refreshToken,
-    });
-    return google.gmail({ version: 'v1', auth: oauth2Client });
+function parseEmailAddress(raw: string): EmailAddress {
+  const match = raw.match(/^(.+?)\s*<(.+?)>$/);
+  if (match) return { name: match[1].trim().replace(/"/g, ''), email: match[2] };
+  return { email: raw.trim() };
+}
+
+function getHeader(headers: gmail_v1.Schema$MessagePartHeader[], name: string): string {
+  const header = headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase());
+  return header?.value || '';
+}
+
+function decodeBase64Url(data: string): string {
+  const base64 = data.replace(/-/g, '+').replace(/_/g, '/');
+  try {
+    return Buffer.from(base64, 'base64').toString('utf-8');
+  } catch {
+    return '';
+  }
+}
+
+function extractBody(payload: gmail_v1.Schema$MessagePart): { text: string; html: string } {
+  let text = '';
+  let html = '';
+
+  if (payload.mimeType === 'text/plain' && payload.body?.data) {
+    text = decodeBase64Url(payload.body.data);
+  } else if (payload.mimeType === 'text/html' && payload.body?.data) {
+    html = decodeBase64Url(payload.body.data);
   }
 
-  async getMessages(account: EmailAccount, options: ListOptions): Promise<ListResult> {
-    const gmail = this.getAuth(account);
-    const query = this.buildQuery(options);
+  if (payload.parts) {
+    for (const part of payload.parts) {
+      const result = extractBody(part);
+      if (result.text) text = result.text;
+      if (result.html) html = result.html;
+    }
+  }
 
-    const res = await gmail.users.messages.list({
+  return { text, html };
+}
+
+function extractAttachments(payload: gmail_v1.Schema$MessagePart, messageId: string): Attachment[] {
+  const attachments: Attachment[] = [];
+
+  if (payload.filename && payload.body?.attachmentId) {
+    attachments.push({
+      id: payload.body.attachmentId,
+      filename: payload.filename,
+      mimeType: payload.mimeType || 'application/octet-stream',
+      size: payload.body.size || 0,
+      url: `/api/emails/${messageId}/attachments/${payload.body.attachmentId}`,
+    });
+  }
+
+  if (payload.parts) {
+    for (const part of payload.parts) {
+      attachments.push(...extractAttachments(part, messageId));
+    }
+  }
+
+  return attachments;
+}
+
+function parseGmailMessage(msg: gmail_v1.Schema$Message, accountId: string): Email {
+  const headers = msg.payload?.headers || [];
+  const from = parseEmailAddress(getHeader(headers, 'From'));
+  const toRaw = getHeader(headers, 'To');
+  const ccRaw = getHeader(headers, 'Cc');
+  const to = toRaw ? toRaw.split(',').map((a) => parseEmailAddress(a.trim())) : [];
+  const cc = ccRaw ? ccRaw.split(',').map((a) => parseEmailAddress(a.trim())) : undefined;
+  const subject = getHeader(headers, 'Subject') || '(No Subject)';
+  const date = getHeader(headers, 'Date');
+  const { text, html } = msg.payload ? extractBody(msg.payload) : { text: '', html: '' };
+  const attachments = msg.payload ? extractAttachments(msg.payload, msg.id || '') : [];
+  const labelIds = msg.labelIds || [];
+
+  return {
+    id: msg.id || '',
+    threadId: msg.threadId || undefined,
+    accountId,
+    provider: 'gmail',
+    from,
+    to,
+    cc,
+    subject,
+    snippet: msg.snippet || '',
+    body: text || html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(),
+    bodyHtml: html || undefined,
+    date: date ? new Date(date).toISOString() : new Date().toISOString(),
+    isRead: !labelIds.includes('UNREAD'),
+    isStarred: labelIds.includes('STARRED'),
+    labels: labelIds.filter((l) => !['UNREAD', 'STARRED', 'IMPORTANT'].includes(l)),
+    folder: labelIds.includes('INBOX')
+      ? 'inbox'
+      : labelIds.includes('SENT')
+        ? 'sent'
+        : labelIds.includes('DRAFT')
+          ? 'drafts'
+          : labelIds.includes('TRASH')
+            ? 'trash'
+            : labelIds.includes('SPAM')
+              ? 'spam'
+              : 'archive',
+    attachments,
+  };
+}
+
+function folderToGmailLabel(folder: string): string {
+  const map: Record<string, string> = {
+    inbox: 'INBOX',
+    sent: 'SENT',
+    drafts: 'DRAFT',
+    trash: 'TRASH',
+    spam: 'SPAM',
+    starred: 'STARRED',
+    important: 'IMPORTANT',
+  };
+  return map[folder] || folder;
+}
+
+function buildRawMessage(draft: Draft, from: string): string {
+  const lines = [
+    `From: ${from}`,
+    `To: ${draft.to.map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join(', ')}`,
+  ];
+
+  if (draft.cc?.length) {
+    lines.push(`Cc: ${draft.cc.map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join(', ')}`);
+  }
+
+  lines.push(`Subject: ${draft.subject}`);
+  lines.push('MIME-Version: 1.0');
+  lines.push('Content-Type: text/plain; charset="UTF-8"');
+
+  if (draft.inReplyTo) {
+    lines.push(`In-Reply-To: ${draft.inReplyTo}`);
+    lines.push(`References: ${draft.inReplyTo}`);
+  }
+
+  lines.push('');
+  lines.push(draft.body);
+
+  const raw = lines.join('\r\n');
+  return Buffer.from(raw).toString('base64url');
+}
+
+export class GmailProvider implements EmailProvider {
+  readonly providerId: EmailProviderId = 'gmail';
+
+  async getMessages(account: EmailAccount, options: ListOptions): Promise<ListResult> {
+    const gmail = getGmailClient(account);
+    const labelIds: string[] = [];
+    let q = options.query || '';
+
+    if (options.folder) {
+      labelIds.push(folderToGmailLabel(options.folder));
+    }
+
+    if (options.label) {
+      labelIds.push(options.label);
+    }
+
+    const response = await gmail.users.messages.list({
       userId: 'me',
-      q: query,
       maxResults: options.maxResults || 20,
-      pageToken: options.pageToken,
+      pageToken: options.pageToken || undefined,
+      labelIds: labelIds.length > 0 ? labelIds : undefined,
+      q: q || undefined,
+      includeSpamTrash: options.includeSpam || false,
     });
 
-    const messages = res.data.messages || [];
-    const emails: Email[] = await Promise.all(
-      messages.map((msg: { id: string }) => this.getMessage(account, msg.id))
-    );
+    const messages = response.data.messages || [];
+    const emails: Email[] = [];
+
+    // Fetch full message data for each (batch for performance)
+    const batchSize = 10;
+    for (let i = 0; i < messages.length; i += batchSize) {
+      const batch = messages.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map((m) =>
+          gmail.users.messages.get({
+            userId: 'me',
+            id: m.id!,
+            format: 'full',
+          })
+        )
+      );
+      emails.push(...results.map((r) => parseGmailMessage(r.data, account.id)));
+    }
 
     return {
       emails,
-      nextPageToken: res.data.nextPageToken,
-      totalCount: res.data.resultSizeEstimate,
+      nextPageToken: response.data.nextPageToken || undefined,
+      totalCount: response.data.resultSizeEstimate || emails.length,
     };
   }
 
   async getMessage(account: EmailAccount, messageId: string): Promise<Email> {
-    const gmail = this.getAuth(account);
-    const res = await gmail.users.messages.get({
+    const gmail = getGmailClient(account);
+    const response = await gmail.users.messages.get({
       userId: 'me',
       id: messageId,
       format: 'full',
     });
-
-    return this.parseMessage(res.data, account);
+    return parseGmailMessage(response.data, account.id);
   }
 
   async searchMessages(account: EmailAccount, query: string, maxResults = 20): Promise<Email[]> {
@@ -76,31 +243,28 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async sendMessage(account: EmailAccount, draft: Draft): Promise<{ id: string }> {
-    const gmail = this.getAuth(account);
-    const raw = this.buildRawMessage(draft, account.email);
+    const gmail = getGmailClient(account);
+    const raw = buildRawMessage(draft, account.email);
 
-    const res = await gmail.users.messages.send({
+    const response = await gmail.users.messages.send({
       userId: 'me',
-      requestBody: { raw },
+      requestBody: {
+        raw,
+        threadId: draft.threadId || undefined,
+      },
     });
 
-    return { id: res.data.id };
+    return { id: response.data.id || '' };
   }
 
   async replyToMessage(account: EmailAccount, messageId: string, draft: Draft): Promise<{ id: string }> {
-    const gmail = this.getAuth(account);
     const original = await this.getMessage(account, messageId);
-    const raw = this.buildRawMessage(
-      { ...draft, subject: `Re: ${original.subject}`, inReplyTo: messageId, threadId: original.threadId },
-      account.email
-    );
-
-    const res = await gmail.users.messages.send({
-      userId: 'me',
-      requestBody: { raw, threadId: original.threadId },
+    return this.sendMessage(account, {
+      ...draft,
+      subject: draft.subject || `Re: ${original.subject}`,
+      inReplyTo: messageId,
+      threadId: original.threadId,
     });
-
-    return { id: res.data.id };
   }
 
   async forwardMessage(account: EmailAccount, messageId: string, to: EmailAddress[]): Promise<{ id: string }> {
@@ -108,12 +272,12 @@ export class GmailAdapter implements EmailProvider {
     return this.sendMessage(account, {
       to,
       subject: `Fwd: ${original.subject}`,
-      body: `---------- Forwarded message ----------\nFrom: ${original.from.email}\nDate: ${original.date}\nSubject: ${original.subject}\n\n${original.body}`,
+      body: `---------- Forwarded message ----------\nFrom: ${original.from.name || original.from.email}\nDate: ${original.date}\nSubject: ${original.subject}\n\n${original.body}`,
     });
   }
 
   async markAsRead(account: EmailAccount, messageId: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -122,7 +286,7 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async markAsUnread(account: EmailAccount, messageId: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -131,7 +295,7 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async starMessage(account: EmailAccount, messageId: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -140,7 +304,7 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async unstarMessage(account: EmailAccount, messageId: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -149,7 +313,7 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async archiveMessage(account: EmailAccount, messageId: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -158,21 +322,25 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async deleteMessage(account: EmailAccount, messageId: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.trash({ userId: 'me', id: messageId });
   }
 
   async moveMessage(account: EmailAccount, messageId: string, folder: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
+    const targetLabel = folderToGmailLabel(folder);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
-      requestBody: { addLabelIds: [folder] },
+      requestBody: {
+        addLabelIds: [targetLabel],
+        removeLabelIds: ['INBOX'],
+      },
     });
   }
 
   async addLabel(account: EmailAccount, messageId: string, label: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -181,7 +349,7 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async removeLabel(account: EmailAccount, messageId: string, label: string): Promise<void> {
-    const gmail = this.getAuth(account);
+    const gmail = getGmailClient(account);
     await gmail.users.messages.modify({
       userId: 'me',
       id: messageId,
@@ -190,108 +358,41 @@ export class GmailAdapter implements EmailProvider {
   }
 
   async getLabels(account: EmailAccount): Promise<Label[]> {
-    const gmail = this.getAuth(account);
-    const res = await gmail.users.labels.list({ userId: 'me' });
+    const gmail = getGmailClient(account);
+    const response = await gmail.users.labels.list({ userId: 'me' });
+    const labels = response.data.labels || [];
 
-    return (res.data.labels || []).map((l: { id: string; name: string; type: string }) => ({
-      id: l.id,
-      name: l.name,
-      type: l.type === 'system' ? 'system' : 'user',
-    }));
+    return labels
+      .filter((l) => l.type === 'user' || ['INBOX', 'SENT', 'DRAFT', 'TRASH', 'SPAM', 'STARRED'].includes(l.id || ''))
+      .map((l) => ({
+        id: l.id || '',
+        name: l.name || '',
+        color: l.color?.backgroundColor || undefined,
+        type: l.type === 'system' ? 'system' as const : 'user' as const,
+      }));
   }
 
   async getFolders(account: EmailAccount): Promise<Folder[]> {
     const labels = await this.getLabels(account);
-    const systemFolders = ['INBOX', 'SENT', 'DRAFT', 'TRASH', 'SPAM'];
-    const folderTypeMap: Record<string, Folder['type']> = {
-      INBOX: 'inbox', SENT: 'sent', DRAFT: 'drafts', TRASH: 'trash', SPAM: 'spam',
-    };
+    const systemFolders: Folder[] = [
+      { id: 'INBOX', name: 'Inbox', path: 'INBOX', unreadCount: 0, totalCount: 0, type: 'inbox' },
+      { id: 'SENT', name: 'Sent', path: 'SENT', unreadCount: 0, totalCount: 0, type: 'sent' },
+      { id: 'DRAFT', name: 'Drafts', path: 'DRAFT', unreadCount: 0, totalCount: 0, type: 'drafts' },
+      { id: 'TRASH', name: 'Trash', path: 'TRASH', unreadCount: 0, totalCount: 0, type: 'trash' },
+      { id: 'SPAM', name: 'Spam', path: 'SPAM', unreadCount: 0, totalCount: 0, type: 'spam' },
+    ];
 
-    return labels
-      .filter((l) => systemFolders.includes(l.id))
+    const userFolders = labels
+      .filter((l) => l.type === 'user')
       .map((l) => ({
         id: l.id,
         name: l.name,
         path: l.id,
         unreadCount: 0,
         totalCount: 0,
-        type: folderTypeMap[l.id] || 'custom',
+        type: 'custom' as const,
       }));
-  }
 
-  // --- Private helpers ---
-
-  private buildQuery(options: ListOptions): string {
-    const parts: string[] = [];
-    if (options.query) parts.push(options.query);
-    if (options.folder === 'inbox') parts.push('in:inbox');
-    if (options.folder === 'sent') parts.push('in:sent');
-    if (options.folder === 'trash') parts.push('in:trash');
-    if (options.folder === 'spam') parts.push('in:spam');
-    if (options.label) parts.push(`label:${options.label}`);
-    if (!options.includeSpam) parts.push('-in:spam -in:trash');
-    return parts.join(' ');
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private parseMessage(data: any, account: EmailAccount): Email {
-    const headers = data.payload?.headers || [];
-    const getHeader = (name: string) =>
-      headers.find((h: { name: string }) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
-
-    const from = this.parseEmailAddress(getHeader('From'));
-    const to = getHeader('To').split(',').map((a: string) => this.parseEmailAddress(a.trim()));
-
-    let body = '';
-    if (data.payload?.body?.data) {
-      body = Buffer.from(data.payload.body.data, 'base64').toString('utf-8');
-    } else if (data.payload?.parts) {
-      const textPart = data.payload.parts.find(
-        (p: { mimeType: string }) => p.mimeType === 'text/plain'
-      );
-      if (textPart?.body?.data) {
-        body = Buffer.from(textPart.body.data, 'base64').toString('utf-8');
-      }
-    }
-
-    return {
-      id: data.id,
-      threadId: data.threadId,
-      accountId: account.id,
-      provider: 'gmail',
-      from,
-      to,
-      subject: getHeader('Subject'),
-      snippet: data.snippet || '',
-      body,
-      date: new Date(parseInt(data.internalDate)).toISOString(),
-      isRead: !data.labelIds?.includes('UNREAD'),
-      isStarred: data.labelIds?.includes('STARRED') || false,
-      labels: data.labelIds || [],
-      folder: data.labelIds?.includes('INBOX') ? 'inbox' : 'sent',
-      attachments: [],
-    };
-  }
-
-  private parseEmailAddress(raw: string): EmailAddress {
-    const match = raw.match(/^(.+?)\s*<(.+?)>$/);
-    if (match) return { name: match[1].trim().replace(/"/g, ''), email: match[2] };
-    return { email: raw.trim() };
-  }
-
-  private buildRawMessage(draft: Draft, fromEmail: string): string {
-    const lines = [
-      `From: ${fromEmail}`,
-      `To: ${draft.to.map((t) => t.name ? `"${t.name}" <${t.email}>` : t.email).join(', ')}`,
-      `Subject: ${draft.subject}`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/plain; charset=utf-8',
-      '',
-      draft.body,
-    ];
-    if (draft.cc?.length) {
-      lines.splice(2, 0, `Cc: ${draft.cc.map((c) => c.email).join(', ')}`);
-    }
-    return Buffer.from(lines.join('\r\n')).toString('base64url');
+    return [...systemFolders, ...userFolders];
   }
 }
